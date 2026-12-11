@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "emqx-cloud-mcp-server"
 version = "0.2.0"
-description = "Local MCP tools for EMQX Cloud Platform and Deployment APIs"
+description = "Local MCP tools for EMQX Cloud Platform, Deployment and Tables APIs"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "NOTICE", "LICENSE.greptime-mcp"]
 dependencies = ["mcp==2.3.0", "httpx2>=2.18.1,<3", "pydantic>=2.14.4,<3"]
 
 [project.urls]
@@ -20,4 +20,4 @@ Issues = "https://github.com/emqx/emqx-cloud-mcp-server/issues"
 emqx-cloud-mcp = "emqxcloud_mcp:main"
 
 [tool.setuptools]
-py-modules = ["emqxcloud_mcp"]
+py-modules = ["emqxcloud_mcp", "emqxcloud_tables_mcp", "emqxcloud_tables_masking"]

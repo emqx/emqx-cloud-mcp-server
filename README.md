@@ -8,11 +8,12 @@ Choose one independent connection:
 
 | Mode | Purpose | Required credentials |
 | --- | --- | --- |
-| `platform` | List projects and deployments, create Dedicated Flex deployments, start deployments | Platform API endpoint, key, and secret |
+| `platform` | List projects and deployments, create Dedicated Flex deployments, start and stop deployments, issue Deployment API keys | Platform API endpoint, key, and secret |
 | `deployment` | Inspect and operate one deployment: clients, subscriptions, metrics, built-in MQTT users and ACLs, banned list, retained messages, publishing, and data integration (connectors, actions, sources, rules) | Deployment API endpoint, key, and secret |
+| `tables` | Read GreptimeDB-backed Tables data using SQL and PromQL | Tables HTTPS endpoint and Read Only username and password |
 
 Each mode exposes only its own tools and reads only its own API credentials.
-Configure the modes separately; use either or both as needed.
+Configure a separate connection for each mode you need.
 
 ## Install
 
@@ -57,7 +58,8 @@ Create a [Platform API key](https://docs.emqx.com/en/cloud/latest/api/api_platfo
 under **Settings → Platform API Key**, choosing the required functionality and
 projects. For broker operations, create a separate
 [Deployment API key](https://docs.emqx.com/en/cloud/latest/api/api_deployment.html)
-on the target deployment's overview page. Map its **App ID** to
+on the target deployment's overview page, or issue one using the Platform
+`create_deployment_api_key` tool. Map its **App ID** to
 `EMQXCLOUD_DEPLOYMENT_API_KEY` and **App Secret** to
 `EMQXCLOUD_DEPLOYMENT_API_SECRET`; these are not MQTT username/password credentials.
 
@@ -77,8 +79,20 @@ All endpoints must use HTTPS and must not contain URL credentials, queries, or
 fragments. The server never follows redirects or uses one API's credentials for
 the other API.
 
-[.env.platform.example](.env.platform.example) and
-[.env.deployment.example](.env.deployment.example) show the separate groups. They
+For Tables, set `EMQXCLOUD_TABLES_ENDPOINT` to the HTTPS origin in **Connection Info**.
+Starter typically uses port `443`. The public Pro endpoint normally includes `:8443`.
+Use `EMQXCLOUD_TABLES_USERNAME` and `EMQXCLOUD_TABLES_PASSWORD` from a Tables user
+with the **Read Only** (`SqlSelect`) privilege and access to the intended database.
+Set `EMQXCLOUD_TABLES_DATABASE` to the default database name when it differs from
+`public`. Server-side privileges determine which databases can be queried.
+The connection uses the GreptimeDB SQL parse endpoint available in Tables 1.3.2.
+Pro private endpoints require a transport outside the scope of this HTTPS mode.
+See the [Tables HTTP API](https://docs.emqx.com/en/cloud/latest/emqx_tables/integration/emqx_tables_http_api.html)
+and [Tables User Management](https://docs.emqx.com/en/cloud/latest/emqx_tables/emqx_tables_user_management.html).
+
+[.env.platform.example](.env.platform.example),
+[.env.deployment.example](.env.deployment.example), and
+[.env.tables.example](.env.tables.example) show the separate groups. They
 are templates, not automatically loaded files. Set the variables before starting
 your agent or use the client's per-server environment settings.
 
@@ -100,7 +114,7 @@ set +a
 codex  # or claude
 ```
 
-Use `.env.deployment` instead for a Deployment connection. On Windows, supply
+Use `.env.deployment` for Deployment or `.env.tables` for Tables. On Windows, supply
 the same variables through your secret manager or private per-server settings.
 Do not commit local credential files. Desktop clients launched from a dock or
 Start menu may not inherit terminal variables; configure their server environment
@@ -149,12 +163,14 @@ For a Deployment entry, use `deployment` in `args` and the three
 `EMQXCLOUD_DEPLOYMENT_*` variables, plus any `EMQXCLOUD_MQTT_PASSWORD*` and
 `EMQXCLOUD_SECRET_*` variables your write tools reference. Check the connection
 with `/mcp`.
+
+For a Tables entry, use `tables` in `args` and the `EMQXCLOUD_TABLES_*` variables.
 See [Claude Code's MCP documentation](https://code.claude.com/docs/en/mcp).
 
 ## Codex
 
-Add the selected connection to your private `~/.codex/config.toml`. Keep only the
-block you need, or use both as independent connections.
+Add the blocks you need to your private `~/.codex/config.toml`. Each block runs
+an independent connection.
 
 Platform connection:
 
@@ -177,11 +193,22 @@ env_vars = ["EMQXCLOUD_DEPLOYMENT_ENDPOINT", "EMQXCLOUD_DEPLOYMENT_API_KEY", "EM
 Add any `EMQXCLOUD_SECRET_*` variables referenced by data-integration configs to
 `env_vars` as well.
 
+For Tables, add a separate connection block.
+
+```toml
+[mcp_servers.emqx-cloud-tables]
+command = "/absolute/path/emqx-cloud-mcp-server/.venv/bin/emqx-cloud-mcp"
+args = ["tables"]
+env_vars = ["EMQXCLOUD_TABLES_ENDPOINT", "EMQXCLOUD_TABLES_USERNAME", "EMQXCLOUD_TABLES_PASSWORD", "EMQXCLOUD_TABLES_DATABASE"]
+```
+
 `env_vars` forwards named variables from the environment used to launch Codex;
 it does not contain their secret values. Check the connection with `codex mcp
 list` and `/mcp`. See [the official Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 
 ## Enable writes
+
+Tables mode is read-only and rejects write and integration flags.
 
 The default is read-only: write tools are not registered. To enable them, add
 `--allow-writes` to the selected server's arguments:
@@ -215,10 +242,32 @@ Deployment connections have two further opt-ins, which can be combined:
 | `--allow-integrations` | Read, Integrations |
 | `--allow-destructive --allow-integrations` | All |
 
-The Platform connection ignores these two options; it has no destructive or
-integration tools.
+For Platform connections, `--allow-destructive` registers `stop_deployment`.
+It does not enable creation or startup; add `--allow-writes` separately if needed.
+`--allow-integrations` has no effect on Platform connections. For example:
+
+```json
+"args": ["platform", "--allow-writes", "--allow-destructive"]
+```
 
 ## Tools
+
+### Tables
+
+| Tool | Purpose |
+| --- | --- |
+| `health_check` | Check the connection, database, and reported server version |
+| `list_tables` | List tables visible to the configured user |
+| `describe_table` | Read table column metadata without sampling rows |
+| `execute_sql` | Execute a single `SELECT`, optionally with SELECT-only CTEs or subqueries |
+| `query_promql_range` | Query a PromQL time range of up to 24 hours and 1,000 points per series |
+
+Start with `health_check`, then `list_tables` and `describe_table`. `execute_sql`
+checks the parsed statement before execution. Use SQL `LIMIT` and a time filter
+to bound database work. Output limits can truncate rows or series. Use explicit
+RFC 3339 start and end times for PromQL. Configure database and table privileges
+to match the data the MCP client may see. Masking matches returned column and
+label names such as `password`, `token`, and `api_key`.
 
 ### Platform
 
@@ -227,13 +276,22 @@ integration tools.
 | `list_projects` | Read | Lists visible projects |
 | `list_deployments` | Read | Lists visible deployments |
 | `get_deployment` | Read | Reads one deployment's actual status |
+| `get_deployment_api_key_receipt` | Read | Reads a local issuance record without returning credentials or calling Cloud |
+| `create_deployment_api_key` | Write | Issues one Deployment key with an explicit whitelist; retains the once-only secret in a private local receipt |
 | `create_deployment` | Write | Creates a paid Dedicated Flex deployment; requires project, cloud, region, connections and TPS; defaults to `v5`, also accepts `v6` |
 | `start_deployment` | Write | Starts a stopped deployment; an already-running deployment is a no-op |
+| `stop_deployment` | Destructive | Requires `--allow-destructive`; stops a running deployment after authorization for the exact deployment, interrupting service; an already-stopped deployment is a no-op |
 
 Creation and startup return once the API accepts the request. Keep the returned
 `deploymentID` and call `get_deployment` at most once per minute until it reports
 `running`. An accepted request does not prove readiness or MQTT connectivity.
 Creation requires a configured payment method and is rate-limited by EMQX Cloud.
+
+Stopping uses the [Platform stop API](https://docs.emqx.com/en/cloud/latest/api/deployment_manage.html#stop-deployment).
+The API validates whether the deployment edition supports stopping. The tool
+checks the deployment ID and requires `running` status before sending the stop
+request. API acceptance does not mean stopping has completed; call
+`get_deployment` at most once per minute until it reports `stopped`.
 
 If a write times out, the connection is interrupted, or its result is unknown,
 inspect the remote resource before trying again. Writes are never automatically
@@ -348,24 +406,101 @@ variable from its own environment. Only `EMQXCLOUD_SECRET_*` names are accepted,
 their values are redacted from tool results, and they must be forwarded to the
 MCP process like the API credentials.
 
+### Connection information and key issuance
+
+`get_deployment` and `create_deployment` return `connection_info` from the Platform
+detail response: `address`, `api_endpoint`, and `ports` (`protocol`, `port`, `status`).
+Missing or null connections remain `null`; unavailable endpoints and listener
+status are preserved. Malformed connection data is unavailable, malformed listener
+entries become null, and a warning preserves the successful deployment result.
+The deployment list does not fetch connection details.
+
+With Platform `--allow-writes`, call `create_deployment_api_key` with:
+
+```json
+{
+  "deployment_id": "your-deployment-id",
+  "issuance_id": "bootstrap-readonly-1",
+  "whitelist": {"/api/v5/clients": ["GET"]},
+  "description": "Read clients for MCP validation"
+}
+```
+
+The exact deployment must be running Dedicated or Dedicated Flex. The Platform
+key needs deployment management and the separate `Deployment_API_Key` service.
+Cloud limits issuance to five keys per deployment and two successful creations
+per hour per Platform key. No default or implicit permissions are granted.
+
+The once-only `app_id` and `app_secret` remain in a local JSON receipt. Default
+storage is `$XDG_STATE_HOME/emqx-cloud-mcp`, falling back to
+`~/.local/state/emqx-cloud-mcp` when XDG_STATE_HOME is unset, empty or relative.
+`--state-dir` overrides this location. Use a dedicated private directory outside
+the Git checkout and share it among MCP processes managing the same account. Moving to another directory
+cannot carry forward the issuance safeguards unless its existing records move too.
+New receipts are stored as `<issuance_id>.json` under a `scope-<hash>` directory
+for the Platform endpoint and deployment. The server also reads older receipts
+stored directly under the state directory. Restart all MCP processes that share
+this directory when updating to the scoped layout.
+
+Tool results expose status and whether a temporary result exists, never file
+paths or credentials. **Operator action only, outside the AI client:** configure
+`EMQXCLOUD_DEPLOYMENT_*` locally from the private record. AI agents must not read
+receipt or temporary files through shell/filesystem tools or paste their contents
+into conversation. These instructions cannot restrict a host agent's independent
+filesystem access; configure that boundary in the AI client and operating system.
+Receipts contain plaintext secrets; exclude them from version control and shared
+backups.
+
+On POSIX, new receipt files use mode 0600 and new state directories use 0700.
+Directory entries are fsynced before POST and after temporary-file creation and
+replacement. Existing directory permissions remain the operator's responsibility.
+Windows does not enforce these POSIX modes or directory fsync; the operator must
+verify a private Windows ACL, particularly for a custom `--state-dir`.
+
+The server reserves both the exclusive receipt and the temporary result file
+before POST. Existing issuance IDs block creation across deployments, including
+after restart. A per-Platform-endpoint/deployment lock serializes local scanning
+and issuance across MCP processes. Uncertain receipts and incomplete temporary
+results block further issuance for that deployment. A corrupt older flat receipt
+blocks all issuance when its deployment cannot be determined. After a crash, a
+remaining `.lock` directory blocks its deployment and a `.id-lock` directory
+blocks reuse of its issuance ID until the operator reconciles the state.
+Key updates, deletion and replacement tools remain unavailable with destructive
+access. Separately authorized new keys are allowed only after uncertain issuance
+has been resolved.
+
+Use `get_deployment_api_key_receipt` to recover local status without contacting
+Cloud or reissuing. `issued` means a complete HTTP 201 response was saved;
+`uncertain` means manual Console reconciliation is required; `rejected` means a
+confirmed API rejection was recorded. `temporary_result_available` warns that a
+`.tmp` file may contain the once-only result even when `secret_available` is false.
+The tool does not read or promote that temporary result. Partial credentials are
+preserved privately. The operator must reconcile issuance in Console and recover
+any private temporary result outside the AI client before manually resolving the
+uncertain record or stale lock; never discard recovery state just to retry.
+Receipts cannot recover a missing secret or detect remote revocation/permission
+drift. Clean dependent resources and revoke keys in Console before deliberate
+manual state transfer. Use the same private state directory after restarts.
+
 ## Create a deployment, then manage it
 
 1. Use a Platform connection to create the deployment and query its status.
-2. Once it is running, create a Deployment API key in the target deployment's
+2. Once it is running, use `create_deployment_api_key` or create a Deployment API key in the target deployment's
    Console page and copy its endpoint.
 3. Configure a separate Deployment connection with that endpoint and key.
 4. Use that connection to configure MQTT users, ACLs and data integration, and
    to inspect clients, subscriptions and metrics.
 
-The Platform API does not supply Deployment API credentials. The server does not
-guess MQTT addresses or Deployment API endpoints. Each Deployment connection
+Platform and Deployment API credentials are independent; the Platform key can
+issue a Deployment key only with the separate service permission. The server
+uses returned connection information without guessing endpoints. Each Deployment connection
 targets the endpoint configured by its operator; configuring multiple deployments
 requires separate connections with their own environment settings.
 
 ## First checks and example prompts
 
 After configuring a client, open `/mcp` and confirm the selected server is
-connected. A default Platform connection exposes 3 tools; a default Deployment
+connected. A default Platform connection exposes 4 tools; a default Deployment
 connection exposes 16. Start with a harmless read:
 
 - "List the projects and deployments available through emqx-cloud-platform."
@@ -395,6 +530,25 @@ use that tool. See [SECURITY.md](SECURITY.md) for the trust boundaries.
 | Timeout or TLS error | Check DNS, firewall/VPC access and the endpoint certificate. Keep certificate verification enabled. |
 | Write tools missing | Update that connection's startup flags and restart/reconnect the MCP server. |
 
+### Unsupported requests
+
+The tools returned by `tools/list` are the operations available through the current
+connection. Deployment deletion is not implemented, even with `--allow-writes`
+or `--allow-destructive`. Stopping requires a Platform connection with
+`--allow-destructive`. Other tools may need a different mode or an explicit
+startup flag.
+
+The server instructs AI clients to explain unsupported requests before taking
+further action. For example, when asked to delete a deployment, the client should
+say: "Deleting deployments is not supported by this MCP server. No delete request
+has been sent. You can manage deletion in the Cloud Console."
+
+Calling an unregistered tool returns an explicit error without making an API
+request. The server instructs clients to obtain separate approval before using
+direct APIs, shell commands, scripts or other tools as a fallback. These
+instructions cannot prevent a host client from independently using those tools;
+enforce those permissions and approvals in the client as well.
+
 After updating this checkout, reinstall with the installation command and restart
 the MCP connection. Pin a reviewed commit for repeatable installations.
 
@@ -404,9 +558,9 @@ the MCP connection. Pin a reviewed commit for repeatable installations.
 - Deployment tools use the documented EMQX `/api/v5` Deployment API of Dedicated Flex deployments; Platform support for creating `v6` is not a claim of support for every v6 API.
 - API availability depends on deployment edition, EMQX version, region and key permissions. This server does not expose every EMQX Cloud feature; Serverless, BYOC and every customer network have not been validated by this repository's tests.
 - New deployments require separately configured Deployment API credentials and a network path from the local MCP process to that endpoint.
-- Deployment stopping and deletion, TLS, schema registry, message transformation and schema validation, user import, retained-message payload lookup, and bulk-clear operations are not exposed.
+- Deployment deletion, TLS, schema registry, message transformation and schema validation, user import, retained-message payload lookup, and bulk-clear operations are not exposed.
 - On Dedicated Flex, the EMQX Cloud API gateway rejects identities containing `/` (for example a client ID `site/a`) in URL paths with HTTP 400; such users, clients and ACLs must be managed in the Console. Other deployment types were not tested.
-- `--allow-writes` permits credential and complete-ACL changes, `--allow-integrations` permits data flows to external systems, and `--allow-destructive` adds deletes, kickouts and bans. Local client tool-approval settings and the API key's scope must match the customer's intended access.
+- `--allow-writes` permits credential and complete-ACL changes, `--allow-integrations` permits data flows to external systems, and `--allow-destructive` adds Platform stops or Deployment deletes, kickouts and bans. Local client tool-approval settings and the API key's scope must match the customer's intended access.
 - Base64 publish payloads must be valid base64 without whitespace; zero-byte retained payloads require `--allow-destructive` after decoding.
 
 ## Development checks
@@ -422,4 +576,5 @@ Cloud acceptance and sessions inside Claude Code or Codex are separate checks.
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for Provider attribution.
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions
+and the [MIT license](LICENSE.greptime-mcp) for the GreptimeDB masking code.

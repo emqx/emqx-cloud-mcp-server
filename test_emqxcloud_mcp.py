@@ -1,19 +1,23 @@
 """Hermetic API-contract and real stdio protocol tests; no live Cloud credentials."""
 
 import base64
+import asyncio
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx2
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
-from emqxcloud_mcp import API, APIError, MAX_RESPONSE_BYTES, build_server
+from emqxcloud_mcp import API, APIError, MAX_RESPONSE_BYTES, ToolError, build_server, validate_issuance_id
 
 
 def environment(mode):
@@ -38,6 +42,12 @@ def output(result):
     if result.structured_content is not None:
         return result.structured_content
     return json.loads(result.content[0].text)
+
+
+def scoped_receipt(directory, issuance_id, deployment_id="d"):
+    endpoint = environment("platform")["EMQXCLOUD_PLATFORM_ENDPOINT"]
+    identity = hashlib.sha256((endpoint + "\0" + deployment_id).encode()).hexdigest()
+    return Path(directory) / ("scope-" + identity) / (issuance_id + ".json")
 
 
 class APITests(unittest.IsolatedAsyncioTestCase):
@@ -131,21 +141,268 @@ class APITests(unittest.IsolatedAsyncioTestCase):
 
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
-    async def call(self, mode, name, args, responses, *, writes=True, destructive=True, integrations=True, extra_env=None):
+    @unittest.skipUnless(os.name == "posix", "Directory fsync is POSIX-only")
+    async def test_receipt_namespace_is_synced_before_post_and_after_replace(self):
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "new" / "parents" / "state"
+            receipt = scoped_receipt(state, "key")
+            new_directories = {child.parent: child for child in (state, state.parent, state.parent.parent)}
+            original_replace = os.replace
+            async def reply(request):
+                if request.method == "GET":
+                    return httpx2.Response(200, json={"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})
+                self.assertEqual(events[-1], (receipt.parent, True))
+                for parent in new_directories:
+                    self.assertIn((parent, True), events)
+                self.assertEqual(json.loads(receipt.read_text())["status"], "uncertain")
+                self.assertTrue(receipt.with_suffix(".tmp").is_file())
+                events.append("POST")
+                return httpx2.Response(201, json={"appID": "ak", "appSecret": "sk"})
+            def replace(*args):
+                self.assertEqual(events[-1], (receipt.parent, True))
+                events.append("replace")
+                original_replace(*args)
+            def record_sync(path):
+                child = new_directories.get(path)
+                events.append((path, child is None or child.is_dir()))
+            server = build_server("platform", True, environment("platform"), httpx2.AsyncClient(transport=httpx2.MockTransport(reply)), state_dir=state)
+            with patch("emqxcloud_mcp.sync_directory", side_effect=record_sync), patch("emqxcloud_mcp.os.replace", side_effect=replace):
+                async with Client(server) as client:
+                    result = await client.call_tool("create_deployment_api_key", {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}})
+            self.assertFalse(result.is_error)
+            self.assertEqual(events[events.index("replace") + 1], (receipt.parent, True))
+            self.assertEqual(events.count("POST"), 1)
+
+    async def test_directory_sync_failure_after_reservation_prevents_post(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = scoped_receipt(directory, "key")
+            def fail_after_reservation(_):
+                if path.exists():
+                    raise OSError
+            with patch("emqxcloud_mcp.sync_directory", side_effect=fail_after_reservation):
+                result = await self.call("platform", "create_deployment_api_key", args,
+                                         [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertEqual([r.method for r in self.requests], ["GET"])
+            self.assertEqual(json.loads(path.read_text())["status"], "uncertain")
+
+    async def test_stale_lock_and_unreadable_directory_block_without_http(self):
+        args = {"deployment_id": "d", "issuance_id": "new", "whitelist": {"/api/v5/clients": ["GET"]}}
+        endpoint = environment("platform")["EMQXCLOUD_PLATFORM_ENDPOINT"]
+        with tempfile.TemporaryDirectory() as directory:
+            identity = hashlib.sha256((endpoint + "\0d").encode()).hexdigest()
+            lock = Path(directory) / (identity + ".lock")
+            lock.mkdir()
+            result = await self.call("platform", "create_deployment_api_key", args, [], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertEqual(self.requests, [])
+            self.assertTrue(lock.exists())
+        with tempfile.TemporaryDirectory() as directory, patch("emqxcloud_mcp.Path.iterdir", side_effect=PermissionError):
+            result = await self.call("platform", "create_deployment_api_key", args, [], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertEqual(self.requests, [])
+
+    async def test_xdg_state_home_and_local_receipt_annotations(self):
+        for xdg in (None, "relative", ""):
+            env = environment("platform")
+            if xdg is not None:
+                env["XDG_STATE_HOME"] = xdg
+            with tempfile.TemporaryDirectory() as directory, patch("emqxcloud_mcp.Path.home", return_value=Path(directory)):
+                state = Path(directory) / ".local/state/emqx-cloud-mcp"
+                state.mkdir(parents=True)
+                (state / "old.json").write_text(json.dumps({"issuance_id": "old", "deployment_id": "d", "platform_endpoint": env["EMQXCLOUD_PLATFORM_ENDPOINT"], "status": "uncertain"}))
+                async with Client(build_server("platform", env=env)) as client:
+                    result = await client.call_tool("get_deployment_api_key_receipt", {"issuance_id": "old"})
+                    self.assertFalse(result.is_error)
+                    tool = next(t for t in (await client.list_tools()).tools if t.name == "get_deployment_api_key_receipt")
+                    self.assertFalse(tool.annotations.open_world_hint)
+                    self.assertIn("Use get_deployment_api_key_receipt to recover", client.instructions)
+                    self.assertNotIn("Read receipts to recover", client.instructions)
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "emqx-cloud-mcp"
+            state.mkdir()
+            (state / "scope-old.json").write_text(json.dumps({"issuance_id": "scope-old", "deployment_id": "d", "platform_endpoint": environment("platform")["EMQXCLOUD_PLATFORM_ENDPOINT"], "status": "uncertain"}))
+            result = await self.call("platform", "get_deployment_api_key_receipt", {"issuance_id": "scope-old"}, [], extra_env={"XDG_STATE_HOME": directory})
+            self.assertFalse(result.is_error)
+            self.assertEqual(self.requests, [])
+
+    async def test_receipt_directory_resolution_only_uses_home_for_platform_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = str(Path(directory) / "state")
+            for mode, state_dir, extra_env in (("deployment", None, {}), ("platform", state, {}),
+                                               ("platform", None, {"XDG_STATE_HOME": state})):
+                with self.subTest(mode=mode, state_dir=state_dir, extra_env=extra_env), patch("emqxcloud_mcp.Path.home", side_effect=RuntimeError):
+                    async with Client(build_server(mode, state_dir=state_dir, env=environment(mode) | extra_env)) as client:
+                        self.assertTrue((await client.list_tools()).tools)
+        with patch("emqxcloud_mcp.Path.home", side_effect=RuntimeError):
+            with self.assertRaisesRegex(ValueError, "XDG_STATE_HOME"):
+                build_server("platform", env=environment("platform"))
+        with self.assertRaisesRegex(ValueError, "private local directory"):
+            build_server("platform", env=environment("platform"), state_dir=" ")
+
+    def test_windows_device_names_are_not_issuance_ids(self):
+        with patch("emqxcloud_mcp.os", SimpleNamespace(name="nt")):
+            for name in ("Con", "NUL", "COM1", "lpt9"):
+                with self.subTest(name=name), self.assertRaisesRegex(ToolError, "reserved Windows device name"):
+                    validate_issuance_id(name)
+            validate_issuance_id("normal-id")
+
+    async def test_bad_connection_data_does_not_hide_successful_paid_creation(self):
+        for connection in ("invalid", {"ports": {}}, {"ports": [None, 123, {"protocol": "mqtts", "port": 8883, "status": "stopped"}]}):
+            result = await self.call("platform", "create_deployment", {"project_id": "p", "platform": "aws", "region": "us-east-1", "connections": 1000, "tps": 1000},
+                                     [(201, {"deploymentID": "created", "status": "pending", "connection": connection})])
+            self.assertFalse(result.is_error)
+            self.assertTrue(output(result)["accepted"])
+            self.assertEqual(output(result)["deploymentID"], "created")
+            self.assertIn("connection_info_warning", output(result))
+            if isinstance(connection, dict) and isinstance(connection["ports"], list):
+                self.assertEqual(output(result)["connection_info"]["ports"], [None, None, {"protocol": "mqtts", "port": 8883, "status": "stopped"}])
+
+    async def test_concurrent_new_ids_cannot_bypass_deployment_guard(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        requests = []
+        async def reply(request):
+            requests.append(request.method)
+            if request.method == "GET":
+                started.set()
+                await release.wait()
+                return httpx2.Response(200, json={"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})
+            return httpx2.Response(503, json={})
+        with tempfile.TemporaryDirectory() as directory:
+            first = build_server("platform", True, environment("platform"), httpx2.AsyncClient(transport=httpx2.MockTransport(reply)), state_dir=directory)
+            aliased = environment("platform") | {"EMQXCLOUD_PLATFORM_ENDPOINT": "https://PLATFORM.example:443/public_api/v1"}
+            second = build_server("platform", True, aliased, httpx2.AsyncClient(transport=httpx2.MockTransport(reply)), state_dir=directory)
+            args = {"deployment_id": "d", "issuance_id": "first", "whitelist": {"/api/v5/clients": ["GET"]}}
+            async with Client(first) as one, Client(second) as two:
+                task = asyncio.create_task(one.call_tool("create_deployment_api_key", args))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                try:
+                    blocked = await two.call_tool("create_deployment_api_key", args | {"issuance_id": "second"})
+                    self.assertTrue(blocked.is_error)
+                    duplicate = await two.call_tool("create_deployment_api_key", args | {"deployment_id": "other"})
+                    self.assertTrue(duplicate.is_error)
+                    self.assertEqual(requests, ["GET"])
+                finally:
+                    release.set()
+                    result = await task
+                self.assertEqual(output(result)["status"], "uncertain")
+                blocked = await two.call_tool("create_deployment_api_key", args | {"issuance_id": "third"})
+                self.assertTrue(blocked.is_error)
+                self.assertEqual(requests, ["GET", "POST"])
+
+    async def test_uncertain_receipts_are_scoped_and_invalid_state_fails_closed(self):
+        args = {"deployment_id": "d", "issuance_id": "new", "whitelist": {"/api/v5/clients": ["GET"]}}
+        record = {"issuance_id": "old", "deployment_id": "d", "platform_endpoint": environment("platform")["EMQXCLOUD_PLATFORM_ENDPOINT"], "status": "uncertain"}
+        ready = (200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})
+        for changes, suffix, blocked in (({}, ".json", True), ({}, ".tmp", True),
+                                          ({"platform_endpoint": "https://PLATFORM.example:443/public_api/v1"}, ".json", True),
+                                          ({"deployment_id": "other"}, ".json", False),
+                                          ({"platform_endpoint": "https://other.example/public_api/v1"}, ".json", False),
+                                          ({"status": "issued", "app_id": "ak", "app_secret": "sk"}, ".json", False),
+                                          ({"status": "rejected"}, ".json", False)):
+            with self.subTest(changes=changes, suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / ("old" + suffix)).write_text(json.dumps(record | changes))
+                result = await self.call("platform", "create_deployment_api_key", args,
+                                         [ready, (201, {"appID": "ak", "appSecret": "sk"})], state_dir=directory)
+                self.assertEqual(result.is_error, blocked)
+                self.assertEqual([r.method for r in self.requests], [] if blocked else ["GET", "POST"])
+        for invalid in ([], None, "string", 12, {}, record | {"status": []}):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "old.json").write_text(json.dumps(invalid))
+                read = await self.call("platform", "get_deployment_api_key_receipt", {"issuance_id": "old"}, [], state_dir=directory)
+                self.assertTrue(read.is_error)
+                self.assertIn("Receipt is unavailable or invalid", read.content[0].text)
+                create = await self.call("platform", "create_deployment_api_key", args, [], state_dir=directory)
+                self.assertTrue(create.is_error)
+                self.assertEqual(self.requests, [])
+
+    async def test_corrupt_scoped_receipt_does_not_block_another_deployment(self):
+        args = {"deployment_id": "d", "issuance_id": "new", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            damaged = scoped_receipt(directory, "old", deployment_id="other")
+            damaged.parent.mkdir()
+            damaged.write_text("")
+            result = await self.call("platform", "create_deployment_api_key", args | {"deployment_id": "other"}, [], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertEqual(self.requests, [])
+            result = await self.call("platform", "create_deployment_api_key", args,
+                                     [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"}),
+                                      (201, {"appID": "test-app", "appSecret": "test-secret"})], state_dir=directory)
+            self.assertEqual(output(result)["status"], "issued")
+            self.assertEqual([r.method for r in self.requests], ["GET", "POST"])
+
+    async def test_stale_temporary_file_in_another_scope_blocks_id_before_post(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            scoped = scoped_receipt(directory, "key", deployment_id="other").with_suffix(".tmp")
+            scoped.parent.mkdir()
+            for stale in (Path(directory) / "key.tmp", scoped):
+                stale.write_text(json.dumps({"issuance_id": "key", "deployment_id": "other", "status": "uncertain",
+                                             "platform_endpoint": environment("platform")["EMQXCLOUD_PLATFORM_ENDPOINT"]}))
+                result = await self.call("platform", "create_deployment_api_key", args, [], state_dir=directory)
+                self.assertTrue(result.is_error)
+                self.assertEqual(self.requests, [])
+                self.assertIn("Issuance record already exists", result.content[0].text)
+                stale.unlink()
+
+    async def test_existing_state_directory_allows_unreadable_parent(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+
+            def sync(path):
+                if path == state.parent:
+                    raise PermissionError
+
+            with patch("emqxcloud_mcp.sync_directory", side_effect=sync):
+                result = await self.call("platform", "create_deployment_api_key", args,
+                                         [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"}),
+                                          (201, {"appID": "test-app", "appSecret": "test-secret"})], state_dir=state)
+            self.assertEqual(output(result)["status"], "issued")
+
+    async def test_tool_results_do_not_direct_agents_to_read_private_files(self):
+        args = {"deployment_id": "d", "issuance_id": "a", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            result = await self.call("platform", "create_deployment_api_key", args,
+                                     [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"}),
+                                      (201, {"appID": "issued-ak", "appSecret": "private-secret"})], state_dir=directory)
+            self.assertNotIn("receipt_path", output(result))
+            self.assertIn("outside the AI client", output(result)["next_step"])
+            self.assertIn("Do not read", output(result)["next_step"])
+            self.assertNotIn(directory, str(result))
+
+    async def test_uncertain_issuance_blocks_a_new_id_for_same_deployment(self):
+        args = {"deployment_id": "d", "issuance_id": "a", "whitelist": {"/api/v5/clients": ["GET"]}}
+        ready = (200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})
+        with tempfile.TemporaryDirectory() as directory:
+            result = await self.call("platform", "create_deployment_api_key", args, [ready, (503, {})], state_dir=directory)
+            self.assertEqual(output(result)["status"], "uncertain")
+            result = await self.call("platform", "create_deployment_api_key", args | {"issuance_id": "b"},
+                                     [ready, (201, {"appID": "ak", "appSecret": "secret"})], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertEqual(self.requests, [])
+
+    async def call(self, mode, name, args, responses, *, writes=True, destructive=True, integrations=True, extra_env=None, state_dir=None):
         self.requests = []
         def reply(request):
             self.requests.append(request)
             response = responses[len(self.requests) - 1]
+            if isinstance(response, Exception):
+                raise response
             return httpx2.Response(response[0], json=response[1])
         env = {**environment(mode), **(extra_env or {})}
         server = build_server(mode, writes, env, httpx2.AsyncClient(transport=httpx2.MockTransport(reply)),
-                              allow_destructive=destructive, allow_integrations=integrations)
+                              allow_destructive=destructive, allow_integrations=integrations, state_dir=state_dir)
         async with Client(server, raise_exceptions=True) as client:
             return await client.call_tool(name, args)
 
     async def test_modes_and_access_levels_are_separate(self):
-        platform = ({"list_projects", "list_deployments", "get_deployment"}, {"create_deployment", "start_deployment"},
-                    set(), set(), set())
+        platform = ({"list_projects", "list_deployments", "get_deployment", "get_deployment_api_key_receipt"},
+                    {"create_deployment", "start_deployment", "create_deployment_api_key"},
+                    {"stop_deployment"}, set(), set())
         deployment = (DEPLOYMENT_READ, DEPLOYMENT_WRITE, DEPLOYMENT_DESTRUCTIVE, DEPLOYMENT_INTEGRATIONS,
                       DEPLOYMENT_INTEGRATIONS_DESTRUCTIVE)
         expected = {"platform": platform, "deployment": deployment}
@@ -173,8 +430,150 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(tool.annotations.read_only_hint, tool.name in read)
                             if tool.name in destructive | integration_delete:
                                 self.assertTrue(tool.annotations.destructive_hint)
-                        self.assertNotIn("stop_deployment", names)
                         self.assertNotIn("delete_deployment", names)
+
+    async def test_unsupported_operations_are_explicit_and_never_reach_api(self):
+        for mode in ("platform", "deployment"):
+            for enabled in (False, True):
+                for name in ("delete_deployment", "unknown_operation", "update_deployment_api_key", "delete_deployment_api_key", "replace_deployment_api_key"):
+                    with self.subTest(mode=mode, enabled=enabled, name=name):
+                        result = await self.call(mode, name, {"deployment_id": "d1"}, [],
+                                                 writes=enabled, destructive=enabled, integrations=enabled)
+                        self.assertTrue(result.is_error)
+                        message = result.content[0].text
+                        self.assertIn("not registered in this EMQX Cloud MCP connection", message)
+                        self.assertIn("No API request was made", message)
+                        self.assertIn("tools/list", message)
+                        self.assertIn("separate explicit user approval", message)
+                        self.assertEqual(self.requests, [])
+
+    async def test_wrong_mode_and_disabled_writes_do_not_fall_back_to_api(self):
+        for mode, name in (("platform", "publish_message"), ("deployment", "start_deployment"),
+                           ("platform", "start_deployment"), ("deployment", "create_authentication_user"),
+                           ("platform", "stop_deployment"), ("deployment", "stop_deployment")):
+            with self.subTest(mode=mode, name=name):
+                result = await self.call(mode, name, {}, [], writes=False, destructive=False, integrations=False)
+                self.assertTrue(result.is_error)
+                self.assertIn("mode/startup flags", result.content[0].text)
+                self.assertEqual(self.requests, [])
+
+    async def test_connection_info_keeps_null_and_listener_status(self):
+        for connection in (None, {}, {"address": None, "apiEndpoint": None, "ports": None},
+                           {"address": "mqtt.example", "apiEndpoint": "https://api.example/api/v5",
+                            "ports": [{"protocol": "mqtts", "port": 8883, "status": "stopped", "secret": "hidden"}]}):
+            result = await self.call("platform", "get_deployment", {"deployment_id": "d"},
+                                     [(200, {"deploymentID": "d", "connection": connection})])
+            self.assertFalse(result.is_error)
+            info = output(result)["connection_info"]
+            if connection is None:
+                self.assertIsNone(info)
+            else:
+                self.assertEqual(info["api_endpoint"], connection.get("apiEndpoint"))
+                if connection.get("ports"):
+                    self.assertEqual(info["ports"], [{"protocol": "mqtts", "port": 8883, "status": "stopped"}])
+        result = await self.call("platform", "get_deployment", {"deployment_id": "d"}, [(200, {"deploymentID": "d"})])
+        self.assertIsNone(output(result)["connection_info"])
+
+    async def test_key_issuance_retains_secret_and_blocks_repeats_across_restart(self):
+        args = {"deployment_id": "d", "issuance_id": "bootstrap", "whitelist": {"/api/v5/clients": ["GET"]}}
+        for status, body, expected in ((201, {"appID": "issued-ak", "appSecret": "issued-secret"}, "issued"),
+                                       (201, {"appID": "issued-ak"}, "uncertain"),
+                                       (201, {"appID": "issued-ak", "appSecret": "******"}, "uncertain"),
+                                       (200, {"appID": "issued-ak", "appSecret": "issued-secret"}, "uncertain"),
+                                       (503, {"message": "issued-secret"}, "uncertain"),
+                                       (403, {"message": "issued-secret"}, "rejected")):
+            with self.subTest(status=status, body=body), tempfile.TemporaryDirectory() as directory:
+                result = await self.call("platform", "create_deployment_api_key", args,
+                                         [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"}),
+                                          (status, body)], state_dir=directory)
+                self.assertFalse(result.is_error)
+                self.assertEqual(output(result)["status"], expected)
+                self.assertNotIn("issued-secret", str(result))
+                self.assertNotIn("issued-ak", str(result))
+                self.assertEqual([r.method for r in self.requests], ["GET", "POST"])
+                self.assertEqual(self.requests[1].url.path, "/public_api/v1/deployments/d/applications")
+                self.assertEqual(json.loads(self.requests[1].content), {"whitelist": args["whitelist"], "description": ""})
+                path = scoped_receipt(directory, "bootstrap")
+                record = json.loads(path.read_text())
+                if expected == "issued":
+                    self.assertEqual(record["app_secret"], "issued-secret")
+                if os.name != "nt":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                read = await self.call("platform", "get_deployment_api_key_receipt", {"issuance_id": "bootstrap"}, [],
+                                       writes=False, state_dir=directory)
+                self.assertEqual(output(read)["status"], expected)
+                self.assertEqual(self.requests, [])
+                for changes in ({}, {"deployment_id": "other"}, {"whitelist": {"/api/v5/clients": ["DELETE"]}}):
+                    repeated = await self.call("platform", "create_deployment_api_key", args | changes, [], state_dir=directory)
+                    self.assertTrue(repeated.is_error)
+                    self.assertEqual(self.requests, [])
+                    self.assertEqual(json.loads(path.read_text()), record)
+
+    async def test_receipt_reservation_failure_prevents_post(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        original_open = os.open
+        for filename in ("key.json", "key.tmp"):
+            def fail_receipt(path, *args, **kwargs):
+                if str(path).endswith(filename):
+                    raise FileExistsError
+                return original_open(path, *args, **kwargs)
+
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory, patch("emqxcloud_mcp.os.open", side_effect=fail_receipt):
+                result = await self.call("platform", "create_deployment_api_key", args,
+                                         [(200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})],
+                                         state_dir=directory)
+                self.assertTrue(result.is_error)
+                self.assertEqual([r.method for r in self.requests], ["GET"])
+        result = await self.call("platform", "get_deployment_api_key_receipt", {"issuance_id": "missing"}, [],
+                                 writes=False, state_dir=directory)
+        self.assertTrue(result.is_error)
+        self.assertEqual(self.requests, [])
+
+    async def test_key_lost_response_and_save_failure_keep_recovery_record(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        ready = (200, {"deploymentID": "d", "deploymentType": "dedicatedFlex", "status": "running"})
+        with tempfile.TemporaryDirectory() as directory:
+            result = await self.call("platform", "create_deployment_api_key", args,
+                                     [ready, httpx2.ReadTimeout("private-credential")], state_dir=directory)
+            self.assertEqual(output(result)["status"], "uncertain")
+            self.assertNotIn("private-credential", str(result))
+            self.assertEqual([r.method for r in self.requests], ["GET", "POST"])
+            self.assertEqual(json.loads(scoped_receipt(directory, "key").read_text())["status"], "uncertain")
+        with tempfile.TemporaryDirectory() as directory, patch("emqxcloud_mcp.os.replace", side_effect=OSError):
+            result = await self.call("platform", "create_deployment_api_key", args,
+                                     [ready, (201, {"appID": "ak", "appSecret": "once-only-secret"})], state_dir=directory)
+            self.assertTrue(result.is_error)
+            self.assertNotIn("once-only-secret", str(result))
+            path = scoped_receipt(directory, "key")
+            self.assertEqual(json.loads(path.read_text())["status"], "uncertain")
+            self.assertEqual(json.loads(path.with_suffix(".tmp").read_text())["app_secret"], "once-only-secret")
+            read = await self.call("platform", "get_deployment_api_key_receipt", {"issuance_id": "key"}, [], state_dir=directory)
+            self.assertTrue(output(read)["temporary_result_available"])
+            self.assertFalse(output(read)["secret_available"])
+            self.assertNotIn("once-only-secret", str(read))
+            blocked = await self.call("platform", "create_deployment_api_key", args | {"issuance_id": "new"}, [], state_dir=directory)
+            self.assertTrue(blocked.is_error)
+            self.assertEqual(self.requests, [])
+            again = await self.call("platform", "create_deployment_api_key", args, [], state_dir=directory)
+            self.assertTrue(again.is_error)
+            self.assertEqual(self.requests, [])
+
+    async def test_key_validation_and_unready_deployments_never_issue(self):
+        args = {"deployment_id": "d", "issuance_id": "key", "whitelist": {"/api/v5/clients": ["GET"]}}
+        with tempfile.TemporaryDirectory() as directory:
+            for invalid in ({"whitelist": {}}, {"whitelist": {" ": ["GET"]}},
+                            {"whitelist": {"/api/v5/clients": []}}, {"whitelist": {"/api/v5/clients": ["get"]}},
+                            {"issuance_id": "../escape"}, {"description": "x" * 129}):
+                result = await self.call("platform", "create_deployment_api_key", args | invalid, [], state_dir=directory)
+                self.assertTrue(result.is_error)
+                self.assertEqual(self.requests, [])
+            for deployment in ({"deploymentID": "other", "status": "running", "deploymentType": "dedicatedFlex"},
+                               {"deploymentID": "d", "status": "stopped", "deploymentType": "dedicatedFlex"},
+                               {"deploymentID": "d", "status": "running", "deploymentType": "serverless"}):
+                result = await self.call("platform", "create_deployment_api_key", args, [(200, deployment)], state_dir=directory)
+                self.assertTrue(result.is_error)
+                self.assertEqual(len(self.requests), 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     async def test_create_contract_and_identity_survive_without_polling(self):
         args = {"project_id": "project-1", "platform": "aws", "region": "us-east-1",
@@ -205,6 +604,8 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_inputs_never_reach_api(self):
         for name, args in [
             ("get_deployment", {"deployment_id": ".."}),
+            ("stop_deployment", {"deployment_id": ".."}),
+            ("stop_deployment", {"deployment_id": ""}),
             ("create_deployment", {"project_id": "p", "platform": "aws", "region": "us-east-1", "connections": True, "tps": 10}),
             ("create_deployment", {"project_id": "p", "platform": "aws", "region": "us-east-1", "connections": 0, "tps": 10}),
         ]:
@@ -217,8 +618,8 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(self.requests[0].url.raw_path, b"/public_api/v1/deployments/a%2Fb%20%2B%3F%25")
 
-    async def test_read_identity_mismatch_prevents_start(self):
-        for tool in ("get_deployment", "start_deployment"):
+    async def test_read_identity_mismatch_prevents_start_and_stop(self):
+        for tool in ("get_deployment", "start_deployment", "stop_deployment"):
             result = await self.call("platform", tool, {"deployment_id": "target"},
                                      [(200, {"deploymentID": "other", "status": "stopped"})])
             self.assertTrue(result.is_error)
@@ -248,6 +649,38 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("status", output(result))
                 self.assertEqual(self.requests[1].method, "POST")
                 self.assertEqual(self.requests[1].url.path, "/public_api/v1/deployments/target/start")
+
+    async def test_stop_checks_state_and_never_claims_stopped(self):
+        for state in ("running", "stopped", "starting", "stopping", "pending", None):
+            with self.subTest(state=state):
+                result = await self.call("platform", "stop_deployment", {"deployment_id": "target"},
+                                         [(200, {"deploymentID": "target", "status": state}),
+                                          (201, {"deploymentID": "target", "operation": "stopping"})], writes=False)
+                self.assertEqual(len(self.requests), 2 if state == "running" else 1)
+                self.assertEqual(self.requests[0].method, "GET")
+                self.assertEqual(self.requests[0].url.path, "/public_api/v1/deployments/target")
+                self.assertEqual(result.is_error, state not in ("running", "stopped"))
+                if state == "running":
+                    self.assertTrue(output(result)["accepted"])
+                    self.assertNotIn("status", output(result))
+                    self.assertIn("confirm stopped", output(result)["next_step"])
+                    self.assertEqual(self.requests[1].method, "POST")
+                    self.assertEqual(self.requests[1].url.path, "/public_api/v1/deployments/target/stop")
+                    self.assertEqual(self.requests[1].content, b"")
+                    self.assertEqual(self.requests[1].headers["Authorization"], self.requests[0].headers["Authorization"])
+                elif state == "stopped":
+                    self.assertFalse(output(result)["changed"])
+
+    async def test_stop_failures_do_not_retry_or_report_success(self):
+        for status in (403, 404, 422, 429, 503):
+            with self.subTest(status=status):
+                result = await self.call("platform", "stop_deployment", {"deployment_id": "target"},
+                                         [(200, {"deploymentID": "target", "status": "running"}),
+                                          (status, {"message": "stop rejected"})])
+                self.assertTrue(result.is_error)
+                self.assertEqual([r.method for r in self.requests], ["GET", "POST"])
+                if status == 503:
+                    self.assertIn("outcome may be unknown", result.content[0].text)
 
     async def test_authentication_password_reference_is_not_exposed(self):
         for name, method in (("create_authentication_user", "POST"), ("update_authentication_user", "PUT")):
@@ -445,6 +878,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await self.call("deployment", name, args, [], **kwargs)
             self.assertTrue(result.is_error)
+            self.assertIn("not registered in this EMQX Cloud MCP connection", result.content[0].text)
             self.assertEqual(self.requests, [])
 
     async def test_cascade_applies_only_to_actions_and_sources(self):
@@ -525,8 +959,40 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                     params = StdioServerParameters(command=sys.executable, args=["-B", script, mode], env=environment(mode))
                     async with Client(params, mode=protocol, read_timeout_seconds=10) as client:
                         tools = (await client.list_tools()).tools
-                    self.assertEqual(len(tools), 3 if mode == "platform" else len(DEPLOYMENT_READ))
+                        instructions = client.instructions
+                        self.assertIn("stop_deployment", instructions)
+                        self.assertIn("delete_deployment", instructions)
+                        self.assertIn("Deployment deletion (delete_deployment) is not implemented", instructions)
+                        self.assertIn("Stopping (stop_deployment) requires platform mode and --allow-destructive", instructions)
+                        self.assertIn("explicitly tell the user", instructions)
+                        self.assertIn("Do not fall back to direct Platform/Deployment API calls", instructions)
+                        self.assertIn("separate explicit user approval", instructions)
+                        result = await client.call_tool("delete_deployment", {"deployment_id": "d1"})
+                        self.assertTrue(result.is_error)
+                        self.assertIn("No API request was made", result.content[0].text)
+                    self.assertEqual(len(tools), 4 if mode == "platform" else len(DEPLOYMENT_READ))
                     self.assertTrue(all(tool.annotations.read_only_hint for tool in tools))
+
+    async def test_platform_stop_discovery_over_stdio_requires_destructive(self):
+        script = str(Path(__file__).with_name("emqxcloud_mcp.py"))
+        for protocol in ("auto", "legacy"):
+            for flag in ("--allow-writes", "--allow-destructive"):
+                with self.subTest(protocol=protocol, flag=flag):
+                    params = StdioServerParameters(command=sys.executable, args=["-B", script, "platform", flag],
+                                                   env=environment("platform"))
+                    async with Client(params, mode=protocol, read_timeout_seconds=10) as client:
+                        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                        self.assertNotIn("delete_deployment", tools)
+                        if flag == "--allow-destructive":
+                            self.assertIn("stop_deployment", tools)
+                            self.assertTrue(tools["stop_deployment"].annotations.destructive_hint)
+                            self.assertNotIn("create_deployment", tools)
+                            self.assertNotIn("start_deployment", tools)
+                        else:
+                            self.assertNotIn("stop_deployment", tools)
+                            result = await client.call_tool("stop_deployment", {"deployment_id": "d1"})
+                            self.assertTrue(result.is_error)
+                            self.assertIn("No API request was made", result.content[0].text)
 
     def test_missing_credentials_fail_without_stdout_or_secret_values(self):
         script = str(Path(__file__).with_name("emqxcloud_mcp.py"))

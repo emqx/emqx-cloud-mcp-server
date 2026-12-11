@@ -10,12 +10,38 @@ credentials. Keep credentials and customer message data out of public issues.
 - This is a local stdio process. The MCP client and operating system control who
   can invoke it and read its environment. It is not a multi-user hosted service.
 - Mode, endpoint and capability flags are trusted operator configuration.
-  Platform and Deployment API credentials are consumed independently. Forward
+  Platform, Deployment and Tables credentials are consumed independently. Forward
   only the selected connection's credentials and required secret variables.
+- Configure Tables with a dedicated Read Only (`SqlSelect`) user and the required
+  database or table ACL. Tables parses user SQL through the configured GreptimeDB
+  endpoint and executes eligible single `SELECT` queries. Database privileges
+  control the tables and scalar functions a query can access, including admin
+  functions. Column and label masking relies on returned names. SQL aliases and
+  PromQL relabeling can change those names, so use database privileges to protect
+  sensitive data.
+  Raw Tables error bodies are withheld from the tool result.
 - Default tool registration is read-oriented. Ordinary writes, destructive
   operations and integration changes require their documented startup flags.
   Cloud API key scopes and client approval settings provide additional controls;
   tool descriptions are not an authorization system.
+- Platform key issuance stores plaintext once-only credentials in private local
+  receipts. On POSIX, newly created files/directories use 0600/0700, and directory
+  entries are fsynced. Windows requires private ACLs verified by the operator;
+  POSIX mode arguments do not enforce those ACLs and directory fsync is unavailable.
+  The operator controls `--state-dir` and existing permissions. Protect and retain
+  this state across restarts and share it between processes managing the same account.
+  Results expose neither file paths nor credentials. Only operators outside the AI
+  client may configure credentials; agents must not read private files or copy their
+  contents into chat. This guidance cannot sandbox a host client's filesystem tools.
+  A per-deployment lock serializes scanning and issuance. Uncertain records or
+  temporary results block new IDs for the same endpoint and deployment. The
+  directory identifies the scope of corrupt records in the new layout. Older
+  flat records of unknown scope fail closed. A crash can leave a stale lock.
+  The operator must reconcile Console and private state before resolving these
+  records/locks. No remote key update/revocation is exposed.
+- Platform `--allow-destructive` permits stopping a deployment, interrupting
+  service and disconnecting clients. It does not enable paid creation/start;
+  those still require `--allow-writes`. Deployment deletion is not exposed.
 - Read results can contain client identifiers, IP addresses and message payloads.
   These reach the AI client and its configured provider/storage. `test_rule`
   requests disabled actions but can update rule metrics.
@@ -25,10 +51,10 @@ credentials. Keep credentials and customer message data out of public issues.
 - The HTTP client requires HTTPS, verifies certificates, refuses redirects,
   bounds responses/time and never automatically retries writes. Network and
   upstream tenant authorization remain EMQX Cloud responsibilities.
-- Exact configured secrets are masked in result/error strings and JSON keys.
+- Exact configured secrets and their Basic Auth token are masked in result/error strings and JSON keys.
   Nonempty local MQTT/integration secrets shorter than eight characters are
-  rejected. This is not protection against encoded secrets, arbitrary upstream
-  credentials, or an actor that can read the process environment.
+  rejected. Limit OS access to the process environment and grant access only to
+  data that the MCP client may receive.
 - Treat remote names, descriptions and message contents as untrusted data.
   Review the exact account, deployment, operation and payload before approving
   changes, especially paid creation, complete ACL replacement and integrations.

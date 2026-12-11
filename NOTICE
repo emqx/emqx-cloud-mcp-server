@@ -9,3 +9,8 @@ under Apache-2.0:
 https://github.com/emqx/terraform-provider-emqxcloud
 
 This project does not redistribute private API contract snapshots.
+
+emqxcloud_tables_masking.py is from GreptimeDB MCP Server v0.6.2
+(bbd48637d33fd9f5a42cbc7688f6077132b79c38), Copyright (c) 2025 Greptime Inc.
+It is licensed under the MIT License. See LICENSE.greptime-mcp.
+https://github.com/GreptimeTeam/greptimedb-mcp-server/tree/v0.6.2
