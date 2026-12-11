@@ -86,12 +86,14 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("unknown", str(error.exception))
 
     async def test_client_error_detail_is_redacted_and_bounded(self):
-        body = {"code": "BAD_REQUEST", "message": "unknown_fields test-platform-secret " + "x" * 2000, "detail": "private-value"}
-        async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(400, json=body))) as http:
+        def reply(request):
+            return httpx2.Response(400, json={"code": "BAD_REQUEST", "detail": "private-value",
+                "message": f"unknown_fields test-platform-secret {request.headers['Authorization']} " + "x" * 2000})
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(reply)) as http:
             with self.assertRaises(APIError) as error:
                 await API("platform", environment("platform"), http).request("PUT", "/deployments")
         text = str(error.exception)
-        self.assertIn("BAD_REQUEST unknown_fields [REDACTED]", text)
+        self.assertIn("BAD_REQUEST unknown_fields [REDACTED] Basic [REDACTED]", text)
         self.assertNotIn("test-platform-secret", text)
         self.assertNotIn("private-value", text)
         self.assertNotIn("outcome may be unknown", text)
@@ -332,6 +334,12 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(output(result), {"identity_type": "username", "identity": "u", "found": False, "rules": []})
 
+    async def test_empty_successful_acl_response_is_an_error(self):
+        result = await self.call("deployment", "get_authorization_rules", {"identity_type": "username", "identity": "u"},
+                                 [(200, None)])
+        self.assertTrue(result.is_error)
+        self.assertIn("unexpected authorization rule set", result.content[0].text)
+
     async def test_destructive_contracts(self):
         for name, args, method, path in (
             ("delete_authentication_user", {"user_id": "a/b"}, "DELETE",
@@ -476,6 +484,9 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output(result), {"rule_id": "r1", "matched": False})
         self.assertEqual(json.loads(self.requests[0].content),
                          {"context": context, "stop_action_after_template_rendering": True})
+        result = await self.call("deployment", "test_rule", {"rule_id": "test-deployment-secret", "context": context},
+                                 [(412, {"code": "NOT_MATCH"})])
+        self.assertEqual(output(result), {"rule_id": "[REDACTED]", "matched": False})
         result = await self.call("deployment", "test_rule", {"rule_id": "r1", "context": context}, [(200, {"t": 1})])
         self.assertEqual(output(result)["output"], {"t": 1})
         result = await self.call("deployment", "test_rule", {"rule_id": "r1", "context": context}, [(503, {})])

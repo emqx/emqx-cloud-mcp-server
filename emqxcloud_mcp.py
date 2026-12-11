@@ -137,12 +137,13 @@ class API:
             raise ValueError(f"{prefix}_ENDPOINT must be HTTPS, end with {suffix}, and have no URL credentials, query or fragment.")
         self.endpoint = endpoint.rstrip("/")
         self.auth = httpx2.BasicAuth(key, secret)
+        basic_token = base64.b64encode(f"{key}:{secret}".encode()).decode("ascii")
         local_secrets = [v for k, v in env.items() if v and SECRET_ENV.fullmatch(k)] if mode == "deployment" else []
         if any(len(v) < MIN_SECRET_LENGTH for v in local_secrets):
             raise ValueError("Configured EMQXCLOUD_MQTT_PASSWORD* and EMQXCLOUD_SECRET_* values must contain at least 8 characters.")
         # Replace once, longest first, so overlapping secrets cannot expose a suffix.
         self.secret_pattern = re.compile("|".join(re.escape(v) for v in
-                                                  sorted({key, secret, *local_secrets}, key=len, reverse=True)))
+                                                  sorted({key, secret, basic_token, *local_secrets}, key=len, reverse=True)))
         self.http = http or httpx2.AsyncClient(timeout=30, follow_redirects=False)
 
     def redact(self, value: object) -> object:
@@ -335,15 +336,6 @@ def build_server(mode: Literal["platform", "deployment"], allow_writes: bool = F
             _, data = await api.request("GET", USERS_PATH + "/" + segment(user_id))
             return api.redact(user(data))
 
-        async def get_or_none(path: str) -> object:
-            try:
-                _, data = await api.request("GET", path)
-            except APIError as exc:
-                if exc.status != 404:
-                    raise
-                return None
-            return data
-
         def integration_path(kind: str, item_id: str | None = None) -> str:
             path = INTEGRATION_PATHS[kind]
             return path if item_id is None else path + "/" + segment(item_id)
@@ -355,8 +347,11 @@ def build_server(mode: Literal["platform", "deployment"], allow_writes: bool = F
             An identity without a rule set returns found=false and an empty rule list.
             """
             _, path = acl_target(identity_type, identity)
-            data = await get_or_none(path)
-            if data is None:
+            try:
+                _, data = await api.request("GET", path)
+            except APIError as exc:
+                if exc.status != 404:
+                    raise
                 return api.redact({"identity_type": identity_type, "identity": identity, "found": False, "rules": []})
             if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
                 raise ToolError("API returned an unexpected authorization rule set.")
@@ -495,7 +490,7 @@ def build_server(mode: Literal["platform", "deployment"], allow_writes: bool = F
             except APIError as exc:
                 if exc.status != 412:
                     raise
-                return {"rule_id": rule_id, "matched": False}
+                return api.redact({"rule_id": rule_id, "matched": False})
             return api.redact({"rule_id": rule_id, "matched": True, "output": data})
 
         if allow_writes:

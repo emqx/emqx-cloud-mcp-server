@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["mcp==2.3.0", "httpx2>=2.13,<3", "pydantic>=2.14,<3"]
+dependencies = ["mcp==2.3.0", "httpx2>=2.18.1,<3", "pydantic>=2.14.4,<3"]
 
 [project.urls]
 Repository = "https://github.com/emqx/emqx-cloud-mcp-server"
